@@ -8,7 +8,7 @@ use url::Url;
 use sitecheck::checks::indexnow::{format_indexnow_text, submit_indexnow};
 use sitecheck::config::{Config, default_config_template};
 use sitecheck::rules::format_rules_catalog;
-use sitecheck::runner::{format_text, run_checks};
+use sitecheck::runner::{format_markdown, format_text, run_checks};
 
 #[derive(Debug, Parser)]
 #[command(name = "sitecheck", version, about)]
@@ -30,6 +30,9 @@ enum Command {
         /// Emit results as JSON.
         #[arg(long)]
         json: bool,
+        /// Emit results as GitHub-flavored Markdown.
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
         /// Treat warnings as failures (non-zero exit code).
         #[arg(long)]
         strict: bool,
@@ -87,6 +90,7 @@ async fn main() -> ExitCode {
             config,
             only,
             json,
+            markdown,
             strict,
         } => {
             let cfg = match Config::from_file(&config) {
@@ -113,6 +117,8 @@ async fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
+            } else if markdown {
+                print!("{}", format_markdown(&summary));
             } else {
                 print!("{}", format_text(&summary));
             }
