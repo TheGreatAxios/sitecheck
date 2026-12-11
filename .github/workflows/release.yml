@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-apple-darwin
+            os: macos-14
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "${TARGET}"
+
+      - name: Package archive and checksum
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVE="sitecheck-${TAG}-${TARGET}.tar.gz"
+          STAGE="$(mktemp -d)"
+          cp "target/${TARGET}/release/sitecheck" "${STAGE}/sitecheck"
+          cp README.md LICENSE-MIT LICENSE-APACHE "${STAGE}/"
+          tar -C "${STAGE}" -czf "${ARCHIVE}" sitecheck README.md LICENSE-MIT LICENSE-APACHE
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          else
+            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          fi
+          rm -rf "${STAGE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            sitecheck-*.tar.gz
+            sitecheck-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          cat sitecheck-*.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/sitecheck-*.tar.gz \
+            dist/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "sitecheck ${GITHUB_REF_NAME}" \
+            --generate-notes
+
+  homebrew:
+    name: Update Homebrew Tap
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Update Formula/sitecheck.rb
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is required to update TheGreatAxios/homebrew-tap"
+            exit 1
+          fi
+
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          SHA_MAC_ARM64="$(awk '{print $1}' "dist/sitecheck-${TAG}-aarch64-apple-darwin.tar.gz.sha256")"
+          SHA_MAC_X64="$(awk '{print $1}' "dist/sitecheck-${TAG}-x86_64-apple-darwin.tar.gz.sha256")"
+          SHA_LINUX_X64="$(awk '{print $1}' "dist/sitecheck-${TAG}-x86_64-unknown-linux-gnu.tar.gz.sha256")"
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/TheGreatAxios/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+
+          cat > tap/Formula/sitecheck.rb <<EOF
+          class Sitecheck < Formula
+            desc "Fast, config-driven web health checks for HTTP, structured data, PageSpeed Insights, Lighthouse, and Google Search Console"
+            homepage "https://github.com/TheGreatAxios/sitecheck"
+            version "${VERSION}"
+            license any_of: ["MIT", "Apache-2.0"]
+
+            on_macos do
+              on_arm do
+                url "https://github.com/TheGreatAxios/sitecheck/releases/download/${TAG}/sitecheck-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_ARM64}"
+              end
+
+              on_intel do
+                url "https://github.com/TheGreatAxios/sitecheck/releases/download/${TAG}/sitecheck-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/TheGreatAxios/sitecheck/releases/download/${TAG}/sitecheck-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_X64}"
+              end
+            end
+
+            def install
+              bin.install "sitecheck"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/sitecheck --version")
+            end
+          end
+          EOF
+
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/sitecheck.rb
+          if git diff --cached --quiet; then
+            echo "Formula/sitecheck.rb already up to date"
+          else
+            git commit -m "sitecheck ${VERSION}"
+            git push origin HEAD
+          fi

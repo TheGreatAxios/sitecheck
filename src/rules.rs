@@ -1,11 +1,41 @@
 use std::fmt::Write as _;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::Serialize;
+
+/// Metadata for a single cataloged audit rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RuleSpec {
     pub id: &'static str,
     pub category: &'static str,
     pub default_severity: &'static str,
     pub description: &'static str,
+}
+
+/// Structured catalog of all built-in and optional adapter rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RulesCatalog {
+    pub total: usize,
+    pub builtin_count: usize,
+    pub adapter_count: usize,
+    pub rules: &'static [RuleSpec],
+}
+
+impl RulesCatalog {
+    /// Build the catalog from [`BUILTIN_RULES`].
+    #[must_use]
+    pub fn builtin() -> Self {
+        let builtin_count = BUILTIN_RULES
+            .iter()
+            .filter(|r| !matches!(r.category, "indexnow" | "axe"))
+            .count();
+        let adapter_count = BUILTIN_RULES.len() - builtin_count;
+        Self {
+            total: BUILTIN_RULES.len(),
+            builtin_count,
+            adapter_count,
+            rules: BUILTIN_RULES,
+        }
+    }
 }
 
 pub const BUILTIN_RULES: &[RuleSpec] = &[

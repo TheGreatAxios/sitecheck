@@ -5,9 +5,15 @@
 [![docs.rs](https://docs.rs/sitecheck/badge.svg)](https://docs.rs/sitecheck)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-A single-config CLI to audit live websites for HTTP, SEO, security headers, structured data, AI crawler readiness, and WCAG accessibility.
+`sitecheck` runs config-driven health checks on live websites. It checks HTTP behavior, SEO metadata, security headers, structured data, AI crawler rules, and WCAG accessibility.
 
-## Quickstart
+## Install
+
+Install with Homebrew (macOS and Linux):
+
+```sh
+brew install TheGreatAxios/tap/sitecheck
+```
 
 Install from [crates.io](https://crates.io/crates/sitecheck):
 
@@ -15,7 +21,7 @@ Install from [crates.io](https://crates.io/crates/sitecheck):
 cargo install sitecheck
 ```
 
-Or install from source:
+Or build from source:
 
 ```sh
 git clone https://github.com/TheGreatAxios/sitecheck.git
@@ -23,17 +29,20 @@ cd sitecheck
 cargo install --path .
 ```
 
-Generate `sitecheck.toml` and run an audit:
+## Quickstart
+
+Create `sitecheck.toml` and run an audit:
 
 ```sh
 sitecheck init https://example.com/
 sitecheck run
 sitecheck run --json --strict
+sitecheck run --markdown
 sitecheck indexnow --dry-run
 sitecheck rules
 ```
 
-Sample output:
+Sample terminal output:
 
 ```text
 sitecheck https://example.com/
@@ -58,9 +67,47 @@ Override any rule severity (`off`, `warn`, or `error`) in `sitecheck.toml`:
 "http/llms-txt" = "off"
 ```
 
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `sitecheck run` | Run enabled health checks from a `sitecheck.toml` file (`--config`, `--only`, `--strict`) |
+| `sitecheck init <URL>` | Generate a starter `sitecheck.toml` for a URL (`--output`) |
+| `sitecheck rules` | List all cataloged rules and their default severities |
+| `sitecheck indexnow` | Submit site URLs to IndexNow after deploy (`--config`, `--dry-run`, `--url`) |
+
+## Output Formats and Discovery
+
+`sitecheck` uses [`squelch`](https://crates.io/crates/squelch) for output formatting, field projection, token budgets, and command discovery. Interactive terminals show human text by default. Piped output defaults to `toon`.
+
+| Flag | Description |
+| --- | --- |
+| `--format <FORMAT>` | Select `toon`, `json`, `yaml`, `md`, or `jsonl` output |
+| `--json` | Shorthand for `--format json` |
+| `--markdown` | Shorthand for `--format md` |
+| `--full-output` | Wrap output in `{ ok, data\|error, meta }` envelope |
+| `--filter-output <PATHS>` | Project output fields with comma-separated dot-paths and array slices |
+| `--token-count` | Print estimated token count instead of the payload |
+| `--token-limit <N>` | Limit output to `N` estimated tokens |
+| `--token-offset <N>` | Start paginated output at token offset `N` |
+| `--llms` | Print a compact Markdown command table and exit |
+| `--llms-full` | Print the full Markdown command manifest and exit |
+| `--schema` | Print JSON Schema for the active command and exit |
+| `--llms-format <FORMAT>` | Select `toon`, `json`, `yaml`, `md`, or `jsonl` for discovery output |
+
+Examples:
+
+```sh
+sitecheck run --format toon
+sitecheck run --json --filter-output url,passed
+sitecheck rules --markdown
+sitecheck --llms
+sitecheck run --schema
+```
+
 ## Checks
 
-Built-in checks cover 47 cataloged rules (plus Clearway's built-in static WCAG 2.0/2.1/2.2 HTML rules under `[a11y]`). A check runs when its `[section]` appears in `sitecheck.toml`. `sitecheck init` enables all built-in sections by default.
+Built-in checks cover 47 cataloged rules plus static WCAG 2.0, 2.1, and 2.2 HTML checks through Clearway under `[a11y]`. A check runs when its `[section]` appears in `sitecheck.toml`. `sitecheck init` enables all built-in sections.
 
 | Section | Type | What it checks |
 | --- | --- | --- |
@@ -73,12 +120,12 @@ Built-in checks cover 47 cataloged rules (plus Clearway's built-in static WCAG 2
 | `[indexnow]` | Opt-in | IndexNow verification key file check and `sitecheck indexnow` post-deploy submission |
 | `[pagespeed]` | Opt-in | Google PageSpeed Insights category scores |
 | `[lighthouse]` | Opt-in | Local Lighthouse runs in headless Chrome |
-| `[axe]` | Opt-in | Live-browser WCAG accessibility audits via `@axe-core/cli` (including computed-style contrast) |
-| `[search_console]` | Opt-in | Google Search Console sitemaps, URL inspection, indexing coverage %, and crawl lag |
+| `[axe]` | Opt-in | Live-browser WCAG accessibility audits via `@axe-core/cli` |
+| `[search_console]` | Opt-in | Google Search Console sitemaps, URL inspection, indexing coverage, and crawl lag |
 
-## Post-Deploy IndexNow & Indexing Tracking
+## Post-Deploy IndexNow and Indexing Tracking
 
-Ping IndexNow search engines right after deploying a site (reads `[indexnow]` and submits all same-origin `/sitemap.xml` URLs by default, or specific `--url` flags):
+Submit updated URLs to IndexNow after deploy. By default, `sitecheck indexnow` reads `[indexnow]` and submits all same-origin `/sitemap.xml` URLs. Pass `--url` to submit specific URLs instead.
 
 ```sh
 wrangler deploy && sitecheck indexnow
@@ -86,14 +133,14 @@ sitecheck indexnow --dry-run --json
 sitecheck indexnow --url https://example.com/ --url https://example.com/blog
 ```
 
-To track SEO, AEO, and Google Search Console indexing coverage/crawl lag over time in CI or cron, see [examples/track-indexing.sh](examples/track-indexing.sh).
+See [examples/track-indexing.sh](examples/track-indexing.sh) for a cron or CI indexing history script.
 
 ## Documentation
 
 - [Configuration reference](docs/configuration.md): all `sitecheck.toml` sections, rule overrides, and environment variables.
-- [Extending and agent loops](docs/extending.md): writing check modules and running `--json --strict` in CI.
+- [Extending and agent loops](docs/extending.md): adding check modules and running `--json --strict` in CI.
 - [Example config](examples/sitecheck.toml): commented starter file.
-- [Indexing tracker script](examples/track-indexing.sh): CI/CD post-deploy IndexNow ping and JSONL health history logger.
+- [Indexing tracker script](examples/track-indexing.sh): post-deploy IndexNow ping and JSONL health logger.
 - [API docs on docs.rs](https://docs.rs/sitecheck) (or build locally with `cargo doc --no-deps --open`).
 
 ## License

@@ -1,6 +1,6 @@
 [package]
 name = "sitecheck"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Fast, config-driven web health checks for HTTP, structured data, PageSpeed Insights, Lighthouse, and Google Search Console."
@@ -19,6 +19,7 @@ jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+squelch = "0.1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time"] }
 toml = "0.8"
@@ -35,6 +36,6 @@ complexity = { level = "warn", priority = -1 }
 perf = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 wildcard_imports = "deny"
-unwrap_used = "warn"
+unwrap_used = "deny"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"

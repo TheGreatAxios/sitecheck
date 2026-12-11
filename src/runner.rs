@@ -184,64 +184,6 @@ pub fn format_text(summary: &RunSummary) -> String {
     out
 }
 
-fn escape_md_cell(value: &str) -> String {
-    value.replace(['\r', '\n'], " ").replace('|', "\\|")
-}
-
-#[must_use]
-pub fn format_markdown(summary: &RunSummary) -> String {
-    let mut pass_count = 0usize;
-    let mut warn_count = 0usize;
-    let mut fail_count = 0usize;
-    for report in &summary.reports {
-        for finding in &report.findings {
-            match finding.severity {
-                Severity::Pass => pass_count += 1,
-                Severity::Warn => warn_count += 1,
-                Severity::Fail => fail_count += 1,
-            }
-        }
-    }
-
-    let overall = if summary.passed { "PASSED" } else { "FAILED" };
-    let mut out = String::new();
-    let _ = writeln!(out, "# Sitecheck Report — {}\n", summary.url);
-    let _ = writeln!(
-        out,
-        "**Result:** {overall} ({pass_count} pass, {warn_count} warn, {fail_count} fail)\n"
-    );
-
-    if pass_count + warn_count + fail_count == 0 {
-        let _ = writeln!(out, "No findings reported.");
-        return out;
-    }
-
-    let _ = writeln!(out, "| Check | Status | Rule | Finding |");
-    let _ = writeln!(out, "| --- | --- | --- | --- |");
-    for report in &summary.reports {
-        for finding in &report.findings {
-            let rule_cell = finding
-                .rule
-                .as_deref()
-                .map_or_else(|| "-".to_owned(), |r| format!("`{}`", escape_md_cell(r)));
-            let message = match &finding.detail {
-                Some(detail) => format!("{}: {detail}", finding.title),
-                None => finding.title.clone(),
-            };
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} |",
-                escape_md_cell(&report.name),
-                finding.severity.tag(),
-                rule_cell,
-                escape_md_cell(&message),
-            );
-        }
-    }
-
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -249,7 +191,7 @@ mod tests {
     use async_trait::async_trait;
     use url::Url;
 
-    use super::{RunSummary, apply_rule_overrides, execute_checks, format_markdown, format_text};
+    use super::{RunSummary, apply_rule_overrides, execute_checks, format_text};
     use crate::check::{Check, CheckContext, CheckError, CheckReport, Finding, Severity};
     use crate::config::RuleLevel;
 
@@ -307,40 +249,6 @@ mod tests {
 
         let rendered = format_text(&summary);
         assert!(rendered.contains("[WARN] seo/apple-touch-icon — apple-touch-icon: missing"));
-    }
-
-    #[test]
-    fn formats_markdown_report_with_summary_and_check_table() {
-        let summary = RunSummary {
-            url: "https://example.com/".to_owned(),
-            passed: false,
-            reports: vec![
-                CheckReport::new(
-                    "http",
-                    vec![
-                        Finding::pass("homepage", Some("HTTP 200".to_owned()))
-                            .with_rule("http/homepage-status"),
-                    ],
-                ),
-                CheckReport::new(
-                    "seo",
-                    vec![
-                        Finding::warn("apple-touch-icon", Some("missing".to_owned()))
-                            .with_rule("seo/apple-touch-icon"),
-                        Finding::fail("title", Some("missing | empty".to_owned()))
-                            .with_rule("seo/title"),
-                    ],
-                ),
-            ],
-        };
-
-        let rendered = format_markdown(&summary);
-        assert!(rendered.starts_with("# Sitecheck Report — https://example.com/\n"));
-        assert!(rendered.contains("**Result:** FAILED (1 pass, 1 warn, 1 fail)"));
-        assert!(rendered.contains("| Check | Status | Rule | Finding |"));
-        assert!(rendered.contains("| http | PASS | `http/homepage-status` | homepage: HTTP 200 |"));
-        assert!(rendered.contains("| seo | WARN | `seo/apple-touch-icon` | apple-touch-icon: missing |"));
-        assert!(rendered.contains("| seo | FAIL | `seo/title` | title: missing \\| empty |"));
     }
 
     #[test]

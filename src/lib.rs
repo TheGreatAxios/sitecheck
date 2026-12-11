@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Config-driven website auditor with 46 built-in HTTP, SEO, security,
 //! structured data, and AI crawler rules, plus optional adapters for `IndexNow`,
 //! `PageSpeed` Insights, Lighthouse, axe-core, and Google Search Console.

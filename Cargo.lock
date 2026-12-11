@@ -1317,7 +1317,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "sitecheck"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -1326,6 +1326,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "squelch",
  "thiserror",
  "tokio",
  "toml",
@@ -1352,6 +1353,17 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "squelch"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12d1304dd603a7e4f8aec403c0355bdb443c3bb4295974153796b644d8f08500"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
