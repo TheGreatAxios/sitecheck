@@ -31,8 +31,16 @@
 //! # }
 //! ```
 
+pub mod agent;
+pub mod assets;
 pub mod check;
 pub mod checks;
 pub mod config;
+pub mod full;
+pub mod intel;
+pub mod mail;
 pub mod rules;
 pub mod runner;
+pub mod security;
+pub mod snapshot;
+pub mod theme;

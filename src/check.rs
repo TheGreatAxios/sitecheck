@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -173,6 +174,53 @@ impl Finding {
         self.items = items;
         self
     }
+}
+
+/// Writes formatted finding lines (including nested items) into `out`.
+pub fn write_findings_text(out: &mut String, findings: &[Finding]) {
+    for finding in findings {
+        match (&finding.rule, &finding.detail) {
+            (Some(rule), Some(detail)) => {
+                let _ = writeln!(
+                    out,
+                    "  [{}] {rule} — {}: {detail}",
+                    finding.severity.tag(),
+                    finding.title
+                );
+            }
+            (Some(rule), None) => {
+                let _ = writeln!(
+                    out,
+                    "  [{}] {rule} — {}",
+                    finding.severity.tag(),
+                    finding.title
+                );
+            }
+            (None, Some(detail)) => {
+                let _ = writeln!(
+                    out,
+                    "  [{}] {}: {detail}",
+                    finding.severity.tag(),
+                    finding.title
+                );
+            }
+            (None, None) => {
+                let _ = writeln!(out, "  [{}] {}", finding.severity.tag(), finding.title);
+            }
+        }
+        for item in &finding.items {
+            let _ = writeln!(out, "    - {item}");
+        }
+    }
+}
+
+/// Formats an audit report header followed by its findings list.
+#[must_use]
+pub fn format_audit_findings_text(header: &str, findings: &[Finding]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{header}");
+    write_findings_text(&mut out, findings);
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]

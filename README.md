@@ -75,6 +75,13 @@ Override any rule severity (`off`, `warn`, or `error`) in `sitecheck.toml`:
 | `sitecheck init <URL>` | Generate a starter `sitecheck.toml` for a URL (`--output`) |
 | `sitecheck rules` | List all cataloged rules and their default severities |
 | `sitecheck indexnow` | Submit site URLs to IndexNow after deploy (`--config`, `--dry-run`, `--url`) |
+| `sitecheck security <URL>` | Audit HTTP security headers, cookies, HTTPS redirects, and optional exposed paths (`--check-exposed`) |
+| `sitecheck mail <DOMAIN>` | Audit domain email authentication (MX, SPF, DMARC, DKIM, MTA-STS, TLS-RPT, BIMI) |
+| `sitecheck assets <URL>` | Audit HTML asset hygiene (images, lazy loading, blocking scripts, fonts, inline bloat) |
+| `sitecheck agent <URL>` | Audit AI and agent readiness (`robots.txt` AI bots, `llms.txt`, JSON-LD, extractability) |
+| `sitecheck intel <URL>` | Fingerprint tech stack, CDN/hosting, third-party scripts, and DNS/CAA/NS records |
+| `sitecheck theme <URL>` | Audit CSS design tokens, color palette, typography, viewport, and stylesheet hygiene |
+| `sitecheck full <URL>` | Fetch a URL once and run core, security, assets, agent, intel, theme, and mail audits (`--strict`, `--check-exposed`) |
 
 ## Output Formats and Discovery
 
