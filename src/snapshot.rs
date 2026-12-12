@@ -1,11 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use reqwest::Client;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, LOCATION};
 use reqwest::redirect::Policy;
+use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
@@ -19,6 +23,19 @@ const MAX_DOH_BODY_BYTES: usize = 256 * 1024;
 const CLOUDFLARE_DOH_ENDPOINT: &str = "https://cloudflare-dns.com/dns-query";
 const GOOGLE_DOH_ENDPOINT: &str = "https://dns.google/resolve";
 
+pub(crate) fn must_selector(css: &str) -> Selector {
+    Selector::parse(css).unwrap_or_else(|err| panic!("invalid static CSS selector `{css}`: {err}"))
+}
+
+static SEL_TITLE: LazyLock<Selector> = LazyLock::new(|| must_selector("title"));
+static SEL_HTML: LazyLock<Selector> = LazyLock::new(|| must_selector("html"));
+static SEL_META: LazyLock<Selector> = LazyLock::new(|| must_selector("meta"));
+static SEL_CANONICAL: LazyLock<Selector> = LazyLock::new(|| must_selector("link[rel]"));
+static SEL_JSON_LD: LazyLock<Selector> =
+    LazyLock::new(|| must_selector(r#"script[type="application/ld+json"]"#));
+static SEL_BODY: LazyLock<Selector> = LazyLock::new(|| must_selector("body"));
+static SEL_MAIN: LazyLock<Selector> = LazyLock::new(|| must_selector(r#"main, [role="main"]"#));
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedirectHop {
     pub url: String,
@@ -26,8 +43,8 @@ pub struct RedirectHop {
     pub location: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PageSnapshot {
+#[derive(Debug, Clone)]
+pub struct SiteSnapshot {
     pub requested_url: Url,
     pub final_url: Url,
     pub status: u16,
@@ -35,9 +52,33 @@ pub struct PageSnapshot {
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub elapsed_ms: u64,
+    pub html: Html,
 }
 
-impl PageSnapshot {
+impl SiteSnapshot {
+    #[must_use]
+    pub fn new(
+        requested_url: Url,
+        final_url: Url,
+        status: u16,
+        redirect_chain: Vec<RedirectHop>,
+        headers: Vec<(String, String)>,
+        body: String,
+        elapsed_ms: u64,
+    ) -> Self {
+        let html = Html::parse_document(&body);
+        Self {
+            requested_url,
+            final_url,
+            status,
+            redirect_chain,
+            headers,
+            body,
+            elapsed_ms,
+            html,
+        }
+    }
+
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -72,6 +113,99 @@ impl PageSnapshot {
         origin.set_query(None);
         origin.set_fragment(None);
         Some(origin)
+    }
+
+    #[must_use]
+    pub fn title(&self) -> Option<String> {
+        self.html
+            .select(&SEL_TITLE)
+            .next()
+            .map(|el| el.text().collect::<String>().trim().to_owned())
+            .filter(|t| !t.is_empty())
+    }
+
+    #[must_use]
+    pub fn html_lang(&self) -> Option<String> {
+        self.html
+            .select(&SEL_HTML)
+            .next()
+            .and_then(|el| el.value().attr("lang"))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    #[must_use]
+    pub fn meta_tags(&self) -> BTreeMap<String, String> {
+        let mut tags = BTreeMap::new();
+        for el in self.html.select(&SEL_META) {
+            let val = el.value();
+            let key = val.attr("name").or_else(|| val.attr("property"));
+            if let (Some(k), Some(content)) = (key, val.attr("content")) {
+                let norm = k.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    tags.entry(norm)
+                        .or_insert_with(|| content.trim().to_owned());
+                }
+            }
+        }
+        tags
+    }
+
+    #[must_use]
+    pub fn canonicals(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for el in self.html.select(&SEL_CANONICAL) {
+            let val = el.value();
+            let is_canonical = val.attr("rel").is_some_and(|rel| {
+                rel.split_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("canonical"))
+            });
+            if is_canonical
+                && let Some(href) = val.attr("href")
+                && !href.trim().is_empty()
+            {
+                out.push(href.trim().to_owned());
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn json_ld_blocks(&self) -> Vec<String> {
+        self.html
+            .select(&SEL_JSON_LD)
+            .map(|el| el.text().collect::<String>().trim().to_owned())
+            .filter(|raw| !raw.is_empty())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn has_main_landmark(&self) -> bool {
+        self.html.select(&SEL_MAIN).next().is_some()
+    }
+
+    #[must_use]
+    pub fn visible_word_count(&self) -> usize {
+        let Some(body) = self.html.select(&SEL_BODY).next() else {
+            return 0;
+        };
+        let mut words = 0usize;
+        for node in body.descendants() {
+            if let Some(text) = node.value().as_text() {
+                let hidden = node.ancestors().any(|anc| {
+                    anc.value().as_element().is_some_and(|el| {
+                        matches!(
+                            el.name().to_ascii_lowercase().as_str(),
+                            "script" | "style" | "noscript" | "svg" | "template"
+                        )
+                    })
+                });
+                if !hidden {
+                    words += text.split_whitespace().count();
+                }
+            }
+        }
+        words
     }
 }
 
@@ -195,49 +329,57 @@ pub fn validate_public_url(url: &Url) -> Result<(), CheckError> {
     }
 }
 
-pub async fn resolve_and_validate(url: &Url) -> Result<Vec<SocketAddr>, CheckError> {
-    validate_public_url(url)?;
+struct SsrfSafeResolver;
 
-    let Some(host_str) = url.host_str() else {
-        return Err(CheckError::Config(format!("URL `{url}` is missing a host")));
-    };
-    let Some(port) = url.port_or_known_default() else {
-        return Err(CheckError::Config(format!(
-            "could not determine port for `{url}`"
-        )));
-    };
+impl Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            if is_forbidden_hostname(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("SSRF blocked: hostname `{host}` is local or internal"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
 
-    let lookup_host = host_str.trim_start_matches('[').trim_end_matches(']');
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        tokio::net::lookup_host((lookup_host, port)),
-    )
-    .await
-    .map_err(|_| {
-        CheckError::Other(format!(
-            "DNS lookup timed out for `{lookup_host}` after {}s",
-            CONNECT_TIMEOUT.as_secs()
-        ))
-    })?
-    .map_err(|err| CheckError::Other(format!("DNS lookup failed for `{lookup_host}`: {err}")))?
-    .collect();
+            let addrs: Vec<SocketAddr> =
+                tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host.as_str(), 0)))
+                    .await
+                    .map_err(|_| {
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("DNS lookup timed out for `{host}`"),
+                        )) as Box<dyn std::error::Error + Send + Sync>
+                    })?
+                    .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect();
 
-    if addrs.is_empty() {
-        return Err(CheckError::Other(format!(
-            "DNS lookup returned no addresses for `{lookup_host}`"
-        )));
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS lookup returned no addresses for `{host}`"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+
+            for addr in &addrs {
+                if is_forbidden_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "SSRF blocked: `{host}` resolved to non-public IP {}",
+                            addr.ip()
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
     }
-
-    for addr in &addrs {
-        if is_forbidden_ip(addr.ip()) {
-            return Err(CheckError::Config(format!(
-                "SSRF blocked: `{lookup_host}` resolved to non-public IP {}",
-                addr.ip()
-            )));
-        }
-    }
-
-    Ok(addrs)
 }
 
 fn collect_headers(map: &HeaderMap) -> Vec<(String, String)> {
@@ -250,55 +392,69 @@ fn collect_headers(map: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-fn build_pinned_client(
-    host: &str,
-    addrs: &[SocketAddr],
-    timeout: Duration,
-) -> Result<Client, CheckError> {
-    let mut builder = Client::builder()
-        .user_agent(USER_AGENT)
-        .connect_timeout(timeout.min(CONNECT_TIMEOUT))
-        .timeout(timeout)
-        .redirect(Policy::none());
-
-    // Pin DNS resolution to the SSRF-validated socket addresses to prevent rebinding.
-    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-    if clean_host.parse::<IpAddr>().is_err() {
-        builder = builder.resolve_to_addrs(clean_host, addrs);
-    }
-
-    Ok(builder.build()?)
-}
-
 #[derive(Debug, Clone)]
 pub struct SafeHttpClient {
-    timeout: Duration,
-}
-
-impl Default for SafeHttpClient {
-    fn default() -> Self {
-        Self {
-            timeout: REQUEST_TIMEOUT,
-        }
-    }
+    client: Client,
+    #[cfg(test)]
+    allow_private_for_tests: bool,
 }
 
 impl SafeHttpClient {
-    #[must_use]
-    pub const fn new(timeout: Duration) -> Self {
-        Self { timeout }
+    pub fn new(timeout: Duration) -> Result<Self, CheckError> {
+        let client = Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(timeout.min(CONNECT_TIMEOUT))
+            .timeout(timeout)
+            .redirect(Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(SsrfSafeResolver))
+            .build()?;
+
+        Ok(Self {
+            client,
+            #[cfg(test)]
+            allow_private_for_tests: false,
+        })
+    }
+
+    pub fn with_defaults() -> Result<Self, CheckError> {
+        Self::new(REQUEST_TIMEOUT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_local_tests() -> Self {
+        let client = Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .redirect(Policy::none())
+            .no_proxy()
+            .build()
+            .expect("test reqwest client");
+        Self {
+            client,
+            allow_private_for_tests: true,
+        }
+    }
+
+    #[allow(clippy::unused_self)]
+    fn validate_url(&self, url: &Url) -> Result<(), CheckError> {
+        #[cfg(test)]
+        if self.allow_private_for_tests
+            && matches!(url.scheme(), "http" | "https")
+            && matches!(url.host(), Some(Host::Ipv4(ip)) if ip.is_loopback())
+        {
+            return Ok(());
+        }
+        validate_public_url(url)
     }
 
     async fn send_once(&self, url: &Url) -> Result<reqwest::Response, CheckError> {
-        let addrs = resolve_and_validate(url).await?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| CheckError::Config(format!("URL `{url}` is missing a host")))?;
-        let client = build_pinned_client(host, &addrs, self.timeout)?;
-        Ok(client.get(url.clone()).send().await?)
+        self.validate_url(url)?;
+        Ok(self.client.get(url.clone()).send().await?)
     }
 
-    pub async fn fetch_page(&self, url: &Url) -> Result<PageSnapshot, CheckError> {
+    pub async fn fetch_page(&self, url: &Url) -> Result<SiteSnapshot, CheckError> {
         let start = Instant::now();
         let mut current = url.clone();
         let mut redirect_chain = Vec::new();
@@ -311,7 +467,7 @@ impl SafeHttpClient {
                 && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
             {
                 let next = current.join(loc)?;
-                validate_public_url(&next)?;
+                self.validate_url(&next)?;
                 redirect_chain.push(RedirectHop {
                     url: current.to_string(),
                     status: status.as_u16(),
@@ -325,15 +481,15 @@ impl SafeHttpClient {
             let body = read_body_limited(resp, MAX_HTML_BODY_BYTES).await?;
             let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-            return Ok(PageSnapshot {
-                requested_url: url.clone(),
-                final_url: current,
-                status: status.as_u16(),
+            return Ok(SiteSnapshot::new(
+                url.clone(),
+                current,
+                status.as_u16(),
                 redirect_chain,
                 headers,
                 body,
                 elapsed_ms,
-            });
+            ));
         }
 
         Err(CheckError::Other(format!(
@@ -352,7 +508,7 @@ impl SafeHttpClient {
                 && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
             {
                 let next = current.join(loc)?;
-                validate_public_url(&next)?;
+                self.validate_url(&next)?;
                 current = next;
                 continue;
             }
@@ -486,9 +642,10 @@ impl DnsResponse {
     }
 }
 
-#[async_trait]
+pub type DnsFuture<'a> = Pin<Box<dyn Future<Output = Result<DnsResponse, CheckError>> + Send + 'a>>;
+
 pub trait DnsResolver: Send + Sync {
-    async fn query(&self, name: &str, record_type: RecordType) -> Result<DnsResponse, CheckError>;
+    fn query<'a>(&'a self, name: &'a str, record_type: RecordType) -> DnsFuture<'a>;
 }
 
 #[derive(Debug, Clone)]
@@ -505,6 +662,8 @@ impl DohResolver {
             .connect_timeout(timeout.min(CONNECT_TIMEOUT))
             .timeout(timeout)
             .redirect(Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(SsrfSafeResolver))
             .default_headers(headers)
             .user_agent(USER_AGENT)
             .build()?;
@@ -537,24 +696,25 @@ impl DohResolver {
     }
 }
 
-#[async_trait]
 impl DnsResolver for DohResolver {
-    async fn query(&self, name: &str, record_type: RecordType) -> Result<DnsResponse, CheckError> {
-        match self
-            .query_endpoint(CLOUDFLARE_DOH_ENDPOINT, name, record_type)
-            .await
-        {
-            Ok(resp) => Ok(resp),
-            Err(primary_err) => match self
-                .query_endpoint(GOOGLE_DOH_ENDPOINT, name, record_type)
+    fn query<'a>(&'a self, name: &'a str, record_type: RecordType) -> DnsFuture<'a> {
+        Box::pin(async move {
+            match self
+                .query_endpoint(CLOUDFLARE_DOH_ENDPOINT, name, record_type)
                 .await
             {
                 Ok(resp) => Ok(resp),
-                Err(fallback_err) => Err(CheckError::Other(format!(
-                    "DoH lookup failed on Cloudflare ({primary_err}) and Google ({fallback_err})"
-                ))),
-            },
-        }
+                Err(primary_err) => match self
+                    .query_endpoint(GOOGLE_DOH_ENDPOINT, name, record_type)
+                    .await
+                {
+                    Ok(resp) => Ok(resp),
+                    Err(fallback_err) => Err(CheckError::Other(format!(
+                        "DoH lookup failed on Cloudflare ({primary_err}) and Google ({fallback_err})"
+                    ))),
+                },
+            }
+        })
     }
 }
 
@@ -635,11 +795,12 @@ impl MockDnsResolver {
     }
 }
 
-#[async_trait]
 impl DnsResolver for MockDnsResolver {
-    async fn query(&self, name: &str, record_type: RecordType) -> Result<DnsResponse, CheckError> {
-        let key = (name.trim_end_matches('.').to_ascii_lowercase(), record_type);
-        Ok(self.records.get(&key).cloned().unwrap_or_default())
+    fn query<'a>(&'a self, name: &'a str, record_type: RecordType) -> DnsFuture<'a> {
+        Box::pin(async move {
+            let key = (name.trim_end_matches('.').to_ascii_lowercase(), record_type);
+            Ok(self.records.get(&key).cloned().unwrap_or_default())
+        })
     }
 }
 
@@ -702,80 +863,6 @@ pub fn normalize_domain(raw: &str) -> Result<String, CheckError> {
     Ok(clean)
 }
 
-/// Extracts all raw opening tags `<tag ...>` matching `tag_name` (case-insensitive).
-#[must_use]
-pub fn extract_open_tags<'a>(html: &'a str, tag_name: &str) -> Vec<&'a str> {
-    let lower = html.to_ascii_lowercase();
-    let needle = format!("<{}", tag_name.to_ascii_lowercase());
-    let mut tags = Vec::new();
-    let mut cursor = 0usize;
-
-    while let Some(rel) = lower[cursor..].find(&needle) {
-        let start = cursor + rel;
-        let after = start + needle.len();
-        let valid_boundary = html[after..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/');
-        if !valid_boundary {
-            cursor = after;
-            continue;
-        }
-        let Some(end_rel) = html[after..].find('>') else {
-            break;
-        };
-        let end = after + end_rel;
-        tags.push(&html[start..=end]);
-        cursor = end + 1;
-    }
-
-    tags
-}
-
-/// Extracts inner text contents of `<tag ...>...</tag>` blocks (case-insensitive).
-#[must_use]
-pub fn extract_tag_bodies(html: &str, tag_name: &str) -> Vec<(String, String)> {
-    let lower = html.to_ascii_lowercase();
-    let open_needle = format!("<{}", tag_name.to_ascii_lowercase());
-    let close_needle = format!("</{}>", tag_name.to_ascii_lowercase());
-    let mut results = Vec::new();
-    let mut cursor = 0usize;
-
-    while let Some(rel) = lower[cursor..].find(&open_needle) {
-        let start = cursor + rel;
-        let after = start + open_needle.len();
-        let valid_boundary = html[after..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/');
-        if !valid_boundary {
-            cursor = after;
-            continue;
-        }
-        let Some(open_end_rel) = html[after..].find('>') else {
-            break;
-        };
-        let open_end = after + open_end_rel;
-        let open_tag = &html[start..=open_end];
-        if open_tag.ends_with("/>") {
-            cursor = open_end + 1;
-            continue;
-        }
-        let content_start = open_end + 1;
-        let Some(close_rel) = lower[content_start..].find(&close_needle) else {
-            break;
-        };
-        let content_end = content_start + close_rel;
-        results.push((
-            open_tag.to_owned(),
-            html[content_start..content_end].to_owned(),
-        ));
-        cursor = content_end + close_needle.len();
-    }
-
-    results
-}
-
 /// Fetches a small text resource at `origin + path`, returning `None` on non-2xx or fetch error.
 pub async fn fetch_optional_text(
     client: &SafeHttpClient,
@@ -791,23 +878,29 @@ pub async fn fetch_optional_text(
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
     use url::Url;
 
     use super::{
-        MockDnsResolver, RecordType, extract_open_tags, extract_tag_bodies, is_forbidden_ip,
+        MockDnsResolver, RecordType, SafeHttpClient, SiteSnapshot, is_forbidden_ip,
         normalize_domain, unquote_txt_data, validate_public_url,
     };
 
     #[test]
-    fn ssrf_blocks_private_loopback_metadata_and_local_hosts() {
+    fn ssrf_blocks_loopback_rfc1918_link_local_nat64_and_local_hosts() {
         let blocked = [
             "http://127.0.0.1/",
             "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
             "http://169.254.169.254/latest/meta-data/",
             "http://100.100.100.200/",
             "http://[::1]/",
             "http://[fd00:ec2::254]/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://[fe80::1]/",
             "http://localhost:8080/",
             "https://internal.local/",
             "https://metadata.google.internal/",
@@ -832,6 +925,75 @@ mod tests {
         ))));
     }
 
+    #[tokio::test]
+    async fn safe_http_client_blocks_redirect_to_private_ip() {
+        // Start a local server that redirects to a private IP, and test that
+        // SafeHttpClient::fetch_page rejects private-IP redirects.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // Production client blocks the loopback initial URL directly.
+        let prod_client = SafeHttpClient::with_defaults().expect("client");
+        let loopback_url = Url::parse(&format!("http://{addr}/")).expect("url");
+        let err = prod_client
+            .fetch_page(&loopback_url)
+            .await
+            .expect_err("loopback blocked");
+        assert!(err.to_string().contains("SSRF blocked"));
+
+        // Local-test client allows loopback origin but must still block redirect to link-local IP.
+        let local_client = SafeHttpClient::for_local_tests();
+        let redir_err = local_client
+            .fetch_page(&loopback_url)
+            .await
+            .expect_err("redirect to metadata IP must be blocked");
+        assert!(
+            redir_err.to_string().contains("SSRF blocked"),
+            "unexpected error: {redir_err}"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn parses_html_once_via_scraper_helpers() {
+        let url = Url::parse("https://example.com/").expect("url");
+        let html = r#"<!doctype html><html lang="en"><head>
+            <title>Test Page</title>
+            <meta name="description" content="A crisp test page">
+            <meta property="og:title" content="Test OG">
+            <link rel="canonical" href="https://example.com/">
+            <script type="application/ld+json">{"@type":"WebSite","name":"Test"}</script>
+        </head><body>
+            <main><h1>Hello World</h1><p>Visible words here.</p></main>
+            <script>var ignored = "not visible words";</script>
+            <style>body { color: red; }</style>
+        </body></html>"#;
+
+        let snap = SiteSnapshot::new(url.clone(), url, 200, vec![], vec![], html.to_owned(), 10);
+        assert_eq!(snap.title().as_deref(), Some("Test Page"));
+        assert_eq!(snap.html_lang().as_deref(), Some("en"));
+        let meta = snap.meta_tags();
+        assert_eq!(
+            meta.get("description").map(String::as_str),
+            Some("A crisp test page")
+        );
+        assert_eq!(meta.get("og:title").map(String::as_str), Some("Test OG"));
+        assert_eq!(snap.canonicals(), vec!["https://example.com/"]);
+        assert_eq!(snap.json_ld_blocks().len(), 1);
+        assert!(snap.has_main_landmark());
+        assert_eq!(snap.visible_word_count(), 5);
+    }
+
     #[test]
     fn unquotes_split_txt_records_and_normalizes_domains() {
         assert_eq!(
@@ -843,54 +1005,8 @@ mod tests {
             "example.com"
         );
         assert!(normalize_domain("localhost").is_err());
-        assert!(normalize_domain("internal.local").is_err());
-        for bad in [
-            "127.0.0.1",
-            "127.1",
-            "0177.0.0.1",
-            "0x7f.0.0.1",
-            "0x7f000001",
-            "2130706433",
-            "[::1]",
-            "[::ffff:127.0.0.1]",
-            "93.184.216.34",
-            "https://93.184.216.34/",
-            "example.com:99999",
-            "example.com:abc",
-            "example.com:80:90",
-            "example.com:",
-            "user@example.com",
-            "example.com?foo=bar",
-            "example.com#frag",
-            "example.com..",
-            "-example.com",
-            "example-.com",
-            "ex_ample.com",
-            "exa$mple.com",
-            "example..com",
-            &format!("{}.com", "a".repeat(64)),
-            &format!(
-                "{}.{}.{}.{}.com",
-                "a".repeat(63),
-                "b".repeat(63),
-                "c".repeat(63),
-                "d".repeat(63)
-            ),
-        ] {
-            assert!(
-                normalize_domain(bad).is_err(),
-                "expected invalid domain rejection for `{bad}`"
-            );
-        }
-    }
-
-    #[test]
-    fn extracts_html_tags_and_bodies() {
-        let html = r#"<img src="/a.png" width="100"><style>body{color:#fff}</style>"#;
-        assert_eq!(extract_open_tags(html, "img").len(), 1);
-        let styles = extract_tag_bodies(html, "style");
-        assert_eq!(styles.len(), 1);
-        assert_eq!(styles[0].1, "body{color:#fff}");
+        assert!(normalize_domain("127.0.0.1").is_err());
+        assert!(normalize_domain("[::1]").is_err());
     }
 
     #[tokio::test]

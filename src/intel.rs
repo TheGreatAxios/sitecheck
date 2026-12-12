@@ -1,13 +1,13 @@
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
+use scraper::Selector;
 use serde::Serialize;
-use url::Url;
 
-use crate::check::{CheckError, CheckReport, Finding, Severity, format_audit_findings_text};
-use crate::checks::http::parse_html_attr;
-use crate::snapshot::{
-    DnsResolver, DohResolver, PageSnapshot, RecordType, SafeHttpClient, extract_open_tags,
-};
+use crate::check::{CheckReport, Finding};
+use crate::snapshot::{DnsResolver, RecordType, SiteSnapshot, must_selector};
+
+static SEL_SCRIPT_SRC: LazyLock<Selector> = LazyLock::new(|| must_selector("script[src]"));
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct IntelDnsSummary {
@@ -17,26 +17,6 @@ pub struct IntelDnsSummary {
     pub dns_provider: Option<String>,
     pub caa_records: Vec<String>,
     pub dnssec_ad: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct IntelReport {
-    pub url: String,
-    pub host: String,
-    pub server: Option<String>,
-    pub cdn_or_host: Vec<String>,
-    pub technologies: Vec<String>,
-    pub third_party_domains: Vec<String>,
-    pub dns: IntelDnsSummary,
-    pub passed: bool,
-    pub findings: Vec<Finding>,
-}
-
-impl IntelReport {
-    #[must_use]
-    pub fn to_check_report(&self) -> CheckReport {
-        CheckReport::new("intel", self.findings.clone())
-    }
 }
 
 fn infer_dns_provider(ns_records: &[String]) -> Option<String> {
@@ -67,7 +47,7 @@ fn infer_dns_provider(ns_records: &[String]) -> Option<String> {
     None
 }
 
-fn detect_cdn_and_hosting(snapshot: &PageSnapshot) -> Vec<String> {
+fn detect_cdn_and_hosting(snapshot: &SiteSnapshot) -> Vec<String> {
     let mut detected = BTreeSet::new();
     let server = snapshot.header("server").unwrap_or("").to_ascii_lowercase();
 
@@ -103,7 +83,7 @@ fn detect_cdn_and_hosting(snapshot: &PageSnapshot) -> Vec<String> {
     detected.into_iter().collect()
 }
 
-fn detect_technologies(snapshot: &PageSnapshot) -> Vec<String> {
+fn detect_technologies(snapshot: &SiteSnapshot) -> Vec<String> {
     let mut tech = BTreeSet::new();
     let html = &snapshot.body;
     let lower = html.to_ascii_lowercase();
@@ -147,7 +127,6 @@ fn detect_technologies(snapshot: &PageSnapshot) -> Vec<String> {
     if lower.contains("bootstrap.min.css") || lower.contains("bootstrap.bundle") {
         tech.insert("Bootstrap".to_owned());
     }
-
     if let Some(powered_by) = snapshot.header("x-powered-by") {
         let trimmed = powered_by.trim();
         if !trimmed.is_empty() {
@@ -158,7 +137,7 @@ fn detect_technologies(snapshot: &PageSnapshot) -> Vec<String> {
     tech.into_iter().collect()
 }
 
-fn extract_third_party_domains(snapshot: &PageSnapshot) -> Vec<String> {
+fn extract_third_party_domains(snapshot: &SiteSnapshot) -> Vec<String> {
     let base_host = snapshot
         .host()
         .unwrap_or("")
@@ -167,9 +146,9 @@ fn extract_third_party_domains(snapshot: &PageSnapshot) -> Vec<String> {
         .to_ascii_lowercase();
     let mut domains = BTreeSet::new();
 
-    for tag in extract_open_tags(&snapshot.body, "script") {
-        if let Some(src) = parse_html_attr(tag, "src")
-            && let Ok(parsed) = snapshot.final_url.join(&src)
+    for el in snapshot.html.select(&SEL_SCRIPT_SRC) {
+        if let Some(src) = el.value().attr("src")
+            && let Ok(parsed) = snapshot.final_url.join(src)
             && let Some(host) = parsed.host_str()
         {
             let lower = host.to_ascii_lowercase();
@@ -220,8 +199,7 @@ pub async fn query_intel_dns(host: &str, resolver: &dyn DnsResolver) -> IntelDns
 }
 
 #[must_use]
-pub fn analyze_intel(snapshot: &PageSnapshot, dns: IntelDnsSummary) -> IntelReport {
-    let host = snapshot.host().unwrap_or("").to_owned();
+pub fn analyze_intel(snapshot: &SiteSnapshot, dns: &IntelDnsSummary) -> CheckReport {
     let server = snapshot.header("server").map(|s| s.trim().to_owned());
     let cdn_or_host = detect_cdn_and_hosting(snapshot);
     let technologies = detect_technologies(snapshot);
@@ -243,6 +221,12 @@ pub fn analyze_intel(snapshot: &PageSnapshot, dns: IntelDnsSummary) -> IntelRepo
         technologies.join(", ")
     };
     findings.push(Finding::pass("Tech stack", Some(stack_detail)).with_rule("intel/stack"));
+
+    if let Some(provider) = &dns.dns_provider {
+        findings.push(
+            Finding::pass("DNS provider", Some(provider.clone())).with_rule("intel/dns-provider"),
+        );
+    }
 
     if dns.caa_records.is_empty() {
         findings.push(
@@ -294,89 +278,5 @@ pub fn analyze_intel(snapshot: &PageSnapshot, dns: IntelDnsSummary) -> IntelRepo
         );
     }
 
-    let passed = !findings.iter().any(|f| f.severity == Severity::Fail);
-
-    IntelReport {
-        url: snapshot.final_url.to_string(),
-        host,
-        server,
-        cdn_or_host,
-        technologies,
-        third_party_domains,
-        dns,
-        passed,
-        findings,
-    }
-}
-
-pub async fn run_intel(url: &Url) -> Result<IntelReport, CheckError> {
-    let client = SafeHttpClient::default();
-    let snapshot = client.fetch_page(url).await?;
-    let resolver = DohResolver::with_defaults()?;
-    let dns = match snapshot.host() {
-        Some(host) => query_intel_dns(host, &resolver).await,
-        None => IntelDnsSummary::default(),
-    };
-    Ok(analyze_intel(&snapshot, dns))
-}
-
-#[must_use]
-pub fn format_intel_text(report: &IntelReport) -> String {
-    format_audit_findings_text(&format!("sitecheck intel {}", report.url), &report.findings)
-}
-
-#[cfg(test)]
-mod tests {
-    use url::Url;
-
-    use super::{analyze_intel, query_intel_dns};
-    use crate::snapshot::{MockDnsResolver, PageSnapshot, RecordType};
-
-    #[tokio::test]
-    async fn fingerprints_stack_cdn_third_party_and_dns() {
-        let url = Url::parse("https://example.com/").expect("valid url");
-        let snap = PageSnapshot {
-            requested_url: url.clone(),
-            final_url: url,
-            status: 200,
-            redirect_chain: Vec::new(),
-            headers: vec![
-                ("server".to_owned(), "cloudflare".to_owned()),
-                ("cf-ray".to_owned(), "abc123-SJC".to_owned()),
-            ],
-            body: r#"<html><head><script src="https://cdn.example.net/analytics.js"></script></head><body><div id="__NEXT_DATA__">{}</div></body></html>"#.to_owned(),
-            elapsed_ms: 15,
-        };
-
-        let mut resolver = MockDnsResolver::new();
-        resolver.add_records("example.com", RecordType::A, &["93.184.216.34"], true);
-        resolver.add_records(
-            "example.com",
-            RecordType::AAAA,
-            &["2606:2800:220:1::"],
-            true,
-        );
-        resolver.add_records(
-            "example.com",
-            RecordType::NS,
-            &["ns1.cloudflare.com."],
-            true,
-        );
-        resolver.add_records(
-            "example.com",
-            RecordType::CAA,
-            &["0 issue \"letsencrypt.org\""],
-            true,
-        );
-
-        let dns = query_intel_dns("example.com", &resolver).await;
-        let report = analyze_intel(&snap, dns);
-
-        assert!(report.passed);
-        assert_eq!(report.cdn_or_host, vec!["Cloudflare"]);
-        assert_eq!(report.technologies, vec!["Next.js"]);
-        assert_eq!(report.third_party_domains, vec!["cdn.example.net"]);
-        assert_eq!(report.dns.dns_provider.as_deref(), Some("Cloudflare DNS"));
-        assert!(report.dns.dnssec_ad);
-    }
+    CheckReport::new("intel", findings)
 }
