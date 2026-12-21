@@ -1197,7 +1197,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "sitecheck"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "clap",
  "clearway",
@@ -1236,14 +1236,21 @@ dependencies = [
 
 [[package]]
 name = "squelch"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6522be30aa2e4498c2d3577687b5ad577ddbc986cb8766212e8d89662aa418ba"
+checksum = "1d0d0ba4fff614e6e42ee33ffb399c90da9f73454f89f157a25bf2667184ebeb"
 dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "squelch-style",
 ]
+
+[[package]]
+name = "squelch-style"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8e451f6db3398ec2e413046bb174919ea1bffd3b9794ccec9a75c1af580ed2d"
 
 [[package]]
 name = "stable_deref_trait"

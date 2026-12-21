@@ -1,6 +1,6 @@
 [package]
 name = "sitecheck"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Fast, SSRF-pinned website auditor for HTTP, SEO, accessibility, security headers, assets, AI readiness, intel, theme, and email DNS."
@@ -18,7 +18,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 scraper = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-squelch = "0.2"
+squelch = { version = "0.3", features = ["style"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 toml = "0.8"
@@ -36,5 +36,9 @@ perf = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 wildcard_imports = "deny"
 unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"

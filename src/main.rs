@@ -1,15 +1,16 @@
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use squelch::style::{Align, Badge, Bar, Card, Color, Palette, Style, Table};
 use squelch::{Squelch, SquelchArgs, SquelchError};
 use url::Url;
 
-use sitecheck::audit::{
-    AuditOptions, AuditReport, AuditSection, format_audit_text, run_audit, run_mail_audit,
-};
+use sitecheck::audit::{AuditOptions, AuditReport, AuditSection, run_audit, run_mail_audit};
+use sitecheck::check::{CheckReport, Severity};
 use sitecheck::config::Config;
 
 #[derive(Debug, Parser)]
@@ -54,8 +55,174 @@ enum Command {
     },
 }
 
+fn severity_badge(severity: Severity) -> String {
+    let (fg, bg) = match severity {
+        Severity::Pass => (Color::Ansi(0), Palette::SUCCESS),
+        Severity::Warn => (Color::Ansi(0), Palette::WARN),
+        Severity::Fail => (Color::Ansi(15), Palette::ERROR),
+    };
+    Badge::new(severity.tag()).fg(fg).bg(bg).render()
+}
+
+fn ratio_f64(numerator: usize, denominator: usize) -> f64 {
+    if denominator == 0 {
+        return 1.0;
+    }
+    let num = f64::from(u32::try_from(numerator).unwrap_or(u32::MAX));
+    let den = f64::from(u32::try_from(denominator).unwrap_or(u32::MAX));
+    num / den
+}
+
+fn format_overview_table(sections: &[CheckReport], bold: &Style) -> String {
+    let mut overview = Table::new(["Section", "Status", "Pass", "Warn", "Fail"])
+        .align_col(2, Align::Right)
+        .align_col(3, Align::Right)
+        .align_col(4, Align::Right);
+    for section in sections {
+        let mut s_pass = 0usize;
+        let mut s_warn = 0usize;
+        let mut s_fail = 0usize;
+        for finding in &section.findings {
+            match finding.severity {
+                Severity::Pass => s_pass += 1,
+                Severity::Warn => s_warn += 1,
+                Severity::Fail => s_fail += 1,
+            }
+        }
+        overview = overview.row([
+            bold.render(&section.name),
+            severity_badge(section.status()),
+            s_pass.to_string(),
+            s_warn.to_string(),
+            s_fail.to_string(),
+        ]);
+    }
+    overview.render()
+}
+
+fn format_section_table(section: &CheckReport, bold: &Style, muted: &Style) -> String {
+    let mut table = Table::new(["Status", "Rule", "Check", "Detail"]);
+    for finding in &section.findings {
+        let rule = finding
+            .rule
+            .as_deref()
+            .map_or_else(|| muted.render("—"), |r| muted.render(r));
+        let title = if finding.severity == Severity::Pass {
+            finding.title.clone()
+        } else {
+            bold.render(&finding.title)
+        };
+        let mut detail_lines = Vec::new();
+        if let Some(detail) = &finding.detail {
+            detail_lines.push(detail.clone());
+        }
+        for item in &finding.items {
+            detail_lines.push(format!("• {item}"));
+        }
+        let detail = if detail_lines.is_empty() {
+            muted.render("—")
+        } else {
+            detail_lines.join("\n")
+        };
+        table = table.row([severity_badge(finding.severity), rule, title, detail]);
+    }
+    table.render()
+}
+
+fn format_audit_tty(report: &AuditReport) -> String {
+    let muted = Style::new().fg(Palette::MUTED);
+    let bold = Style::new().bold();
+
+    let status_badge = if report.passed {
+        Badge::new("PASSED")
+            .fg(Color::Ansi(0))
+            .bg(Palette::SUCCESS)
+            .render()
+    } else {
+        Badge::new("FAILED")
+            .fg(Color::Ansi(15))
+            .bg(Palette::ERROR)
+            .render()
+    };
+
+    let total = report
+        .counts
+        .pass
+        .saturating_add(report.counts.warn)
+        .saturating_add(report.counts.fail);
+    let pass_ratio = ratio_f64(report.counts.pass, total);
+    let pct = (pass_ratio * 100.0).round();
+    let bar_fg = if report.counts.fail > 0 {
+        Palette::ERROR
+    } else if report.counts.warn > 0 {
+        Palette::WARN
+    } else {
+        Palette::SUCCESS
+    };
+    let bar = Bar::new(pass_ratio, 20).fill_fg(bar_fg).render();
+
+    let sep = muted.render("·");
+    let target_line = if report.status > 0 {
+        format!(
+            "{}  {sep}  HTTP {}  {sep}  {}",
+            bold.render(&report.url),
+            report.status,
+            muted.render(&format!("{} ms", report.elapsed_ms))
+        )
+    } else {
+        format!("{} {}", muted.render("mail"), bold.render(&report.url))
+    };
+
+    let counts_line = format!(
+        "{}  {sep}  {}  {sep}  {}",
+        Style::new()
+            .fg(Palette::SUCCESS)
+            .bold()
+            .render(&format!("{} pass", report.counts.pass)),
+        Style::new()
+            .fg(Palette::WARN)
+            .bold()
+            .render(&format!("{} warn", report.counts.warn)),
+        Style::new()
+            .fg(Palette::ERROR)
+            .bold()
+            .render(&format!("{} fail", report.counts.fail)),
+    );
+
+    let card_border = if report.passed {
+        Palette::BORDER
+    } else {
+        Palette::ERROR
+    };
+    let card = Card::new("sitecheck")
+        .border_fg(card_border)
+        .line(target_line)
+        .line(format!("{status_badge}  {bar}  {pct:.0}%"))
+        .line(counts_line)
+        .render();
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{card}");
+
+    if report.sections.len() > 1 {
+        let _ = writeln!(out, "\n{}", format_overview_table(&report.sections, &bold));
+    }
+
+    for section in &report.sections {
+        let _ = writeln!(
+            out,
+            "\n{} {}",
+            severity_badge(section.status()),
+            bold.render(&section.name)
+        );
+        let _ = writeln!(out, "{}", format_section_table(section, &bold, &muted));
+    }
+
+    out
+}
+
 fn emit_report(io: &Squelch, report: &AuditReport) -> ExitCode {
-    if let Err(err) = io.emit(report, format_audit_text) {
+    if let Err(err) = io.emit(report, format_audit_tty) {
         return io.emit_error(&err);
     }
     if report.passed {
@@ -122,10 +289,15 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use clap::{CommandFactory as _, Parser};
-    use squelch::{Format, render_llms, render_schema};
+    use std::collections::BTreeMap;
 
-    use super::{Cli, Command};
+    use clap::{CommandFactory as _, Parser};
+    use sitecheck::audit::AuditReport;
+    use sitecheck::check::{CheckReport, Finding};
+    use squelch::style::strip_ansi;
+    use squelch::{Format, Squelch, SquelchArgs, render_llms, render_schema};
+
+    use super::{Cli, Command, format_audit_tty};
 
     #[test]
     fn parses_url_flags_and_mail_subcommand() {
@@ -164,5 +336,57 @@ mod tests {
 
         let schema = render_schema(&cmd, &[]);
         assert!(schema.is_object());
+    }
+
+    #[test]
+    fn renders_styled_tty_report_and_preserves_machine_formats() {
+        let report = AuditReport::from_sections(
+            "https://example.com/".to_owned(),
+            200,
+            42,
+            vec![
+                CheckReport::new(
+                    "http",
+                    vec![
+                        Finding::pass("HTTP 200 OK", Some("42 ms".to_owned()))
+                            .with_rule("http/status"),
+                    ],
+                ),
+                CheckReport::new(
+                    "security",
+                    vec![
+                        Finding::warn("Missing CSP", Some("No Content-Security-Policy".to_owned()))
+                            .with_rule("security/csp"),
+                    ],
+                ),
+            ],
+            &BTreeMap::new(),
+            false,
+        );
+
+        let tty = Squelch::with_tty(&SquelchArgs::default(), true)
+            .render_to_string(&report, format_audit_tty)
+            .expect("tty render");
+        let plain = strip_ansi(&tty);
+        assert!(plain.contains('╭'));
+        assert!(plain.contains("sitecheck"));
+        assert!(plain.contains("PASSED"));
+        assert!(plain.contains("http/status"));
+        assert!(plain.contains("security/csp"));
+
+        let toon = Squelch::with_tty(&SquelchArgs::default(), false)
+            .render_to_string(&report, format_audit_tty)
+            .expect("toon render");
+        assert!(toon.contains("https://example.com/"));
+
+        let json_args = SquelchArgs {
+            json: true,
+            ..SquelchArgs::default()
+        };
+        let json = Squelch::with_tty(&json_args, true)
+            .render_to_string(&report, format_audit_tty)
+            .expect("json render");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(parsed["passed"], true);
     }
 }
